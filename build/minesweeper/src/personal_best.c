@@ -22,6 +22,8 @@ typedef struct {
 } PersonalBestData;
 
 static PersonalBestData data;
+static unsigned short pbPath[32];
+static size_t pbCreateSize;
 static bool loaded = false;
 static bool fileWritable = false;
 static int pendingIndex = -1;
@@ -39,8 +41,8 @@ static void PersonalBest_clear(void) {
     }
 }
 
-static void PersonalBest_path(unsigned short* path) {
-    Bfile_StrToName_ncpy(path, "\\\\fls0\\MINESPB.DAT", 32);
+static void PersonalBest_path(void) {
+    Bfile_StrToName_ncpy(pbPath, "\\\\fls0\\MINESPB.DAT", 32);
 }
 
 void PersonalBest_load(void) {
@@ -48,9 +50,8 @@ void PersonalBest_load(void) {
     loaded = true;
     PersonalBest_clear();
 
-    unsigned short path[32];
-    PersonalBest_path(path);
-    int handle = Bfile_OpenFile_OS(path, READ, 0);
+    PersonalBest_path();
+    int handle = Bfile_OpenFile_OS(pbPath, READ, 0);
     if (handle < 0) return;
 
     int size = Bfile_GetFileSize_OS(handle);
@@ -79,17 +80,16 @@ void PersonalBest_load(void) {
 }
 
 static bool PersonalBest_save(void) {
-    unsigned short path[32];
-    PersonalBest_path(path);
+    PersonalBest_path();
 
     // Creation fails if an unread or damaged file already exists, preserving it.
     if (!fileWritable) {
-        size_t size = sizeof(PersonalBestData);
-        if (Bfile_CreateEntry_OS(path, CREATEMODE_FILE, &size) < 0) return false;
+        pbCreateSize = sizeof(PersonalBestData);
+        if (Bfile_CreateEntry_OS(pbPath, CREATEMODE_FILE, &pbCreateSize) < 0) return false;
         fileWritable = true;
     }
 
-    int handle = Bfile_OpenFile_OS(path, READWRITE, 0);
+    int handle = Bfile_OpenFile_OS(pbPath, READWRITE, 0);
     if (handle < 0) return false;
     bool saved = Bfile_GetFileSize_OS(handle) == (int)sizeof(PersonalBestData) &&
         Bfile_SeekFile_OS(handle, 0) >= 0 &&
