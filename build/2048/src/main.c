@@ -11,8 +11,8 @@
  *   - reaching 2048 shows the win overlay; the next arrow press keeps going;
  *   - game over only when there is no empty cell AND no mergeable pair;
  *   - the game autosaves to \fls0\G2048.DAT while the player pauses and on
- *     exit, and is restored on startup; the best score survives restarts
- *     and game overs.
+ *     exit. G2048.BAK keeps the prior state during a DAT overwrite.
+ *     Unreadable saves stay untouched for the whole session.
  *
  * Original Casio port: wjtje/2048-fx-cg-10-20-50 (AGPL v3).
  */
@@ -24,6 +24,7 @@
 #include <fxcg/system.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <limits.h>
 #include "sprite.h"
 
@@ -96,6 +97,7 @@ static bool settingsOpen;
    PersonalBest_flush notes: retrying Bfile every frame can hang the OS). */
 static bool dirty;       /* RAM state newer than the last successful save */
 static bool saveBroken;  /* a save failed: stop retrying during play */
+static bool saveReadOnly; /* never replace an unverified file, even on EXIT */
 static int movesSinceSave;
 
 /* Cadence: during play the file is written only while the player pauses to
@@ -350,7 +352,7 @@ static void drawStaticFrame(void) {
     drawText(270, 148, "UNDO", 2, TEXT_DARK);
     drawText(270, 164, "SETTINGS", 2, TEXT_DARK);
     drawText(270, 180, "NEW GAME", 2, TEXT_DARK);
-    drawText(270, 196, "SAVE+QUIT", 2, TEXT_DARK);
+    drawText(270, 196, saveReadOnly ? "QUIT" : "SAVE+QUIT", 2, TEXT_DARK);
 }
 
 static void drawOverlay(bool winOverlay) {
@@ -373,11 +375,14 @@ static void drawOverlay(bool winOverlay) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Save / restore (\fls0\G2048.DAT, written while the player pauses)        */
+/* Save / restore (\fls0\G2048.DAT and \fls0\G2048.BAK)               */
 /* ------------------------------------------------------------------ */
 #define SAVE_MAGIC   0x32303438u /* "2048" */
 #define SAVE_VERSION 2u
 #define SAVE_VERSION_LEGACY 1u
+#define BACKUP_MAGIC 0x47384231u /* G8B1 */
+#define BACKUP_COMMITTED 0x444f4e45u /* DONE */
+#define BFILE_ENTRY_NOT_FOUND (-1)
 
 typedef struct {
     unsigned int magic;
@@ -390,15 +395,90 @@ typedef struct {
     unsigned int board[16];
 } SaveState; /* 92 bytes: proven fine for direct read and write here */
 
-static SaveState saveBuf; /* static: the buffer proven good by the STEP runs */
-static unsigned short savePath[32];
+typedef enum {
+    SAVE_MISSING, SAVE_VALID, SAVE_UNREADABLE, SAVE_SKIPPED, SAVE_CLEARED
+} SaveResult;
 
-static void saveMakePath(void) {
-    Bfile_StrToName_ncpy(savePath, "\\\\fls0\\G2048.DAT", 32);
+/* Keep the v1/v2 DAT format. Mark the backup committed only after DAT
+   closes successfully. Even a short write can look like a valid board. */
+typedef struct {
+    unsigned int magic;
+    SaveState previous;
+    unsigned int checksum;
+    /* Last so a short rewrite cannot re-arm the previous backup. */
+    unsigned int committed;
+} SaveBackup;
+
+typedef struct {
+    const char *path;
+    int size;
+    bool exists;
+} SaveFile;
+
+static SaveFile gameFile = {"\\\\fls0\\G2048.DAT", sizeof(SaveState), false};
+static SaveFile backupFile = {"\\\\fls0\\G2048.BAK", sizeof(SaveBackup), false};
+
+/* Bfile buffers, including the create-size argument, live in static RAM. */
+static SaveState saveBuf, nextSave;
+static SaveBackup backup;
+static unsigned short savePath[32];
+static size_t createSize;
+static bool pendingWrite;
+
+static unsigned int backupChecksum(void) {
+    const unsigned char *bytes = (const unsigned char *)&backup;
+    unsigned int hash = 2166136261u;
+    for (size_t i = 0; i < offsetof(SaveBackup, checksum); i++)
+        hash = (hash ^ bytes[i]) * 16777619u;
+    return hash;
+}
+
+/* Write a whole record or just its final commit word. Bfile returns the
+   resulting file position, including the offset, on a successful write. */
+static bool writeRecord(SaveFile *file, const void *data, int offset) {
+    Bfile_StrToName_ncpy(savePath, file->path, 32);
+    if (!file->exists) {
+        /* Only create a missing file. Never delete or recreate an entry. */
+        createSize = (size_t)file->size;
+        if (Bfile_CreateEntry_OS(savePath, CREATEMODE_FILE, &createSize) < 0) return false;
+        file->exists = true;
+    }
+    int handle = Bfile_OpenFile_OS(savePath, READWRITE, 0);
+    if (handle < 0) return false;
+    const unsigned char *start = (const unsigned char *)data + offset;
+    bool ok = Bfile_GetFileSize_OS(handle) == file->size &&
+              Bfile_SeekFile_OS(handle, offset) == offset &&
+              Bfile_WriteFile_OS(handle, start, file->size - offset) == file->size;
+    if (Bfile_CloseFile_OS(handle) < 0) ok = false;
+    return ok;
+}
+
+static bool finishSave(void) {
+    if (!writeRecord(&gameFile, &nextSave, 0)) return false;
+    if (backupFile.exists) {
+        backup.committed = BACKUP_COMMITTED;
+        if (!writeRecord(&backupFile, &backup, offsetof(SaveBackup, committed))) return false;
+    }
+    saveBuf = nextSave;
+    pendingWrite = false;
+    return true;
+}
+
+/* The 2048 add-in links libfxcg without libc. Compare the same bytes
+   that would be written to DAT without depending on libc's memcmp. */
+static bool matchesCurrentSave(const SaveState *candidate) {
+    const unsigned char *current = (const unsigned char *)&saveBuf;
+    const unsigned char *next = (const unsigned char *)candidate;
+    for (size_t i = 0; i < sizeof saveBuf; i++)
+        if (current[i] != next[i]) return false;
+    return true;
 }
 
 static bool saveWriteState(int savedScore, const int src[4][4], bool savedWon, bool savedKeepPlaying) {
-    SaveState* s = &saveBuf;
+    /* On an explicit retry, finish the interrupted DAT before reusing its
+       only good backup. The player may have made more moves since then. */
+    if (pendingWrite && !finishSave()) return false;
+    SaveState* s = &nextSave;
     s->magic = SAVE_MAGIC;
     s->version = SAVE_VERSION;
     s->score = (unsigned int)savedScore;
@@ -408,25 +488,20 @@ static bool saveWriteState(int savedScore, const int src[4][4], bool savedWon, b
     s->settings = options;
     for (int i = 0; i < 16; i++) s->board[i] = (unsigned int)src[i / 4][i % 4];
 
-    saveMakePath();
-    int handle = Bfile_OpenFile_OS(savePath, READWRITE, 0);
-    if (handle < 0) {
-        /* File missing: create it at the exact size (as the original version
-           did, proven working). NEVER delete/recreate an existing file here:
-           the STEP diagnostics showed Bfile_DeleteEntry hangs the OS on this
-           device, and there is no need to ever shrink or reshape the file. */
-        size_t size = sizeof(SaveState);
-        if (Bfile_CreateEntry_OS(savePath, CREATEMODE_FILE, &size) < 0) return false;
-        handle = Bfile_OpenFile_OS(savePath, READWRITE, 0);
+    if (gameFile.exists) {
+        if (matchesCurrentSave(s)) return true;
+        backup.committed = 0;
+        backup.magic = BACKUP_MAGIC;
+        backup.previous = saveBuf;
+        backup.checksum = backupChecksum();
+        if (!writeRecord(&backupFile, &backup, 0)) return false;
     }
-    if (handle < 0) return false;
-    bool ok = Bfile_SeekFile_OS(handle, 0) >= 0 &&
-              Bfile_WriteFile_OS(handle, s, sizeof(SaveState)) == (int)sizeof(SaveState);
-    if (Bfile_CloseFile_OS(handle) < 0) ok = false;
-    return ok;
+    pendingWrite = true;
+    return finishSave();
 }
 
 static void persist(void) {
+    if (saveReadOnly) return;
     bool wasBroken = saveBroken;
     bool ok;
     if (over) {
@@ -455,10 +530,39 @@ static void diag(const char* step) {
     Bdisp_PutDisp_DD();
 }
 
-/* Reads the save with only the syscalls proven safe on this device (open,
-   read, close). Bfile_DeleteEntry is deliberately never called anywhere:
-   the STEP diagnostics showed it hangs this OS. */
-static bool saveLoad(bool restoreGame) {
+static SaveResult readRecord(SaveFile *file, void *data) {
+    file->exists = false;
+    Bfile_StrToName_ncpy(savePath, file->path, 32);
+    int handle = Bfile_OpenFile_OS(savePath, READ, 0);
+    if (handle == BFILE_ENTRY_NOT_FOUND) return SAVE_MISSING;
+    if (handle < 0) return SAVE_UNREADABLE;
+    file->exists = true;
+    bool ok = Bfile_GetFileSize_OS(handle) == file->size &&
+              Bfile_ReadFile_OS(handle, data, file->size, 0) == file->size;
+    if (Bfile_CloseFile_OS(handle) < 0) ok = false;
+    return ok ? SAVE_VALID : SAVE_UNREADABLE;
+}
+
+static bool supportedSave(const SaveState *s) {
+    return s->magic == SAVE_MAGIC &&
+           (s->version == SAVE_VERSION || s->version == SAVE_VERSION_LEGACY);
+}
+
+static bool validSave(const SaveState *s) {
+    if (!supportedSave(s)) return false;
+    if (s->score > MAX_SCORE_VALUE || s->best > INT_MAX || s->best < s->score) return false;
+    if (s->won > 1 || s->keepPlaying > 1 || (s->keepPlaying && !s->won)) return false;
+    if (s->version == SAVE_VERSION && (s->settings & ~OPT_MASK)) return false;
+    bool hasWinningTile = false;
+    for (int i = 0; i < 16; i++) {
+        unsigned int v = s->board[i];
+        if (v != 0 && (v < 2 || v > MAX_TILE_VALUE || (v & (v - 1)))) return false;
+        if (v >= 2048) hasWinningTile = true;
+    }
+    return (s->won != 0) == hasWinningTile;
+}
+
+static SaveResult saveLoad(bool restoreGame) {
     for (int r = 0; r < 4; r++)
         for (int c = 0; c < 4; c++) board[r][c] = 0;
     score = 0;
@@ -466,46 +570,50 @@ static bool saveLoad(bool restoreGame) {
     won = false;
     keepPlaying = false;
     over = false;
+    options = OPT_DEFAULT;
+    pendingWrite = false;
 
-    saveMakePath();
     diag("STEP 1 OPEN");
-    int handle = Bfile_OpenFile_OS(savePath, READ, 0);
-    if (handle < 0) return false;
-
-    diag("STEP 2 READ");
-    int bytesRead = Bfile_ReadFile_OS(handle, &saveBuf, sizeof(SaveState), 0);
-    Bfile_CloseFile_OS(handle);
+    SaveResult primary = readRecord(&gameFile, &saveBuf);
+    saveReadOnly = primary == SAVE_UNREADABLE;
+    if (primary == SAVE_VALID && !supportedSave(&saveBuf)) {
+        saveReadOnly = true;
+        return SAVE_UNREADABLE;
+    }
+    diag("STEP 2 BACKUP");
+    SaveResult saved = readRecord(&backupFile, &backup);
     diag("STEP 3 DONE");
 
-    if (bytesRead != (int)sizeof(SaveState)) return false;
-    if (saveBuf.magic != SAVE_MAGIC) return false;
-    if (saveBuf.version != SAVE_VERSION && saveBuf.version != SAVE_VERSION_LEGACY) return false;
-    if (saveBuf.score > MAX_SCORE_VALUE || saveBuf.best > INT_MAX || saveBuf.best < saveBuf.score) return false;
-    if (saveBuf.won > 1 || saveBuf.keepPlaying > 1 || (saveBuf.keepPlaying && !saveBuf.won)) return false;
-    if (saveBuf.version == SAVE_VERSION && (saveBuf.settings & ~OPT_MASK)) return false;
-    bool hasGame = false;
-    bool hasWinningTile = false;
-    for (int i = 0; i < 16; i++) {
-        unsigned int v = saveBuf.board[i];
-        if (v != 0 && (v < 2 || v > MAX_TILE_VALUE || (v & (v - 1)))) return false;
-        if (v != 0) hasGame = true;
-        if (v >= 2048) hasWinningTile = true;
+    bool validBackup = saved == SAVE_VALID && backup.magic == BACKUP_MAGIC &&
+                       backup.checksum == backupChecksum() && validSave(&backup.previous);
+    if (saved != SAVE_MISSING && !validBackup) saveReadOnly = true;
+    if (validBackup && (primary == SAVE_MISSING || backup.committed != BACKUP_COMMITTED)) {
+        /* A pending backup also covers an interrupted DAT that now reads
+           short. Restore only in RAM and keep both files untouched. */
+        saveBuf = backup.previous;
+        saveReadOnly = true;
+    } else if (primary != SAVE_VALID) {
+        return saveReadOnly ? SAVE_UNREADABLE : SAVE_MISSING;
     }
-    if ((saveBuf.won != 0) != hasWinningTile) return false;
+    if (!validSave(&saveBuf)) {
+        saveReadOnly = true;
+        return SAVE_UNREADABLE;
+    }
 
     /* legacy version-1 files carry no settings word: keep the defaults */
-    if (saveBuf.version >= SAVE_VERSION) options = saveBuf.settings;
-    else options = OPT_DEFAULT;
-
+    if (saveBuf.version == SAVE_VERSION) options = saveBuf.settings;
     best = (int)saveBuf.best;
-    if (!restoreGame || !hasGame) return false; /* a fresh board keeps best and options */
+    if (!restoreGame) return SAVE_SKIPPED;
+    bool hasGame = false;
     for (int i = 0; i < 16; i++) {
         board[i / 4][i % 4] = (int)saveBuf.board[i];
+        if (saveBuf.board[i]) hasGame = true;
     }
+    if (!hasGame) return SAVE_CLEARED;
     score = (int)saveBuf.score;
     won = saveBuf.won != 0;
     keepPlaying = saveBuf.keepPlaying != 0;
-    return true;
+    return SAVE_VALID;
 }
 
 /* ------------------------------------------------------------------ */
@@ -891,7 +999,9 @@ int main(void) {
         if (readKey() != 0) { skipRestore = true; break; }
     }
 
-    bool resumed = saveLoad(!skipRestore);
+    SaveResult loaded = saveLoad(!skipRestore);
+    bool resumed = loaded == SAVE_VALID;
+    saveBroken = saveReadOnly;
     if (resumed && !movesAvailable()) {
         /* the restored board was already dead: show game over and clear */
         over = true;
